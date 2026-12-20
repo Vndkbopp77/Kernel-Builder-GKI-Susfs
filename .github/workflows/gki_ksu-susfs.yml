@@ -7,29 +7,33 @@ on:
         description: 'Build Channel'
         required: false
         type: choice
+        default: dynamic
         options:
+          - dynamic
           - stable
-          - dynamic 
           - main
-          
+
       build_name:
         description: "Build Name"
         required: true
         type: string
+        default: "Pixel8-A17-6.1.162"
 
       target_version:
         description: "Kernel Version"
         required: true
         type: string
+        default: "6.1.162"
 
       root_manager:
         description: "Root Environment"
         required: false
         type: choice
+        default: BakaSU
         options:
-          - KernelSU-Next
-          - SukiSU-Nova
           - BakaSU
+          - SukiSU-Nova
+          - KernelSU-Next
           - KernelSU
           - Stock
 
@@ -37,8 +41,14 @@ on:
         description: "Integrate Root Manager and SUSFS? (Select main channel for kernel root without susfs)"
         required: false
         type: boolean
-        default: true      
-        
+        default: true
+
+      enable_kpm:
+        description: "Inject KernelPatch (KPM) Engine for SukiSU-Nova (keep false on 6.1.162 / Android 17 to avoid bootloops)"
+        required: false
+        type: boolean
+        default: false
+
       enable_nomount:
         description: "Inject NoMount VFS module (Stable for Release, Canary for Latest CI)"
         required: false
@@ -49,15 +59,22 @@ on:
           - "Stable"
           - "Canary"
 
+      enable_net_opts:
+        description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
+        required: false
+        type: boolean
+        default: false
+
       ota_url:
         description: "Full OTA ZIP URL (blank produces AK3 zip)"
         required: false
         type: string
-        
+        default: ''
+
       custom_uname_r:
         description: |
           Custom uname -r
-          <example>  6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+          <example>  6.1.162-android14-11-g2728c769a566-ab16965227
           (Leave blank for repo default)
         required: false
         type: string
@@ -71,13 +88,7 @@ on:
         required: false
         type: string
         default: ''
-        
-      enable_net_opts:
-        description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
-        required: false
-        type: boolean
-        default: false
-        
+
 env:
   MANIFEST_URL: https://android.googlesource.com/kernel/manifest
   OTA_URL: ${{ inputs.ota_url }}
@@ -91,6 +102,12 @@ jobs:
 
       - name: Evaluate OTA URL for payload.bin compatibility
         run: |
+          if [ -z "${OTA_URL:-}" ]; then
+            echo ">>> No OTA URL provided — skipping OTA validation and defaulting to AnyKernel3 ZIP."
+            echo "REPACK_ENABLED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
           sudo apt-get install -qq -y python3-venv > /dev/null
           python3 -m venv .venv
           source .venv/bin/activate
@@ -133,77 +150,65 @@ jobs:
           TARGET_RAW="${{ inputs.target_version }}"
           echo ">>> Raw input received: $TARGET_RAW"
 
-          # Regex to extract only the first instance of an X.Y.Z version format
           TARGET=$(echo "$TARGET_RAW" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)
 
           if [ -z "$TARGET" ]; then
-              echo "[-] Error: Could not extract a valid kernel version (e.g., 6.1.145) from the input."
+              echo "[-] Error: Could not extract a valid kernel version (e.g., 6.1.162) from the input."
               exit 1
           fi
 
           echo ">>> Clean Target Version extracted: $TARGET"
 
-          # Extract the base version (e.g., turns 6.1.145 into 6.1)
           BASE_VER=$(echo "$TARGET" | cut -d. -f1,2)
           DB_FILE="tools/master_kernel_db.json"
           MANIFEST_BRANCH=""
-             
-          # Export to global runner environment immediately
-          echo "BASE_VER=$BASE_VER" >> $GITHUB_ENV
-          
-          # --- QUERY UNIFIED JSON DATABASE ---
+
+          echo "BASE_VER=$BASE_VER" >> "$GITHUB_ENV"
+
+          case "$BASE_VER" in
+              "5.10") ANDROID_VER="android12" ;;
+              "5.15") ANDROID_VER="android13" ;;
+              "6.1")  ANDROID_VER="android14" ;;
+              "6.6")  ANDROID_VER="android15" ;;
+              "6.12") ANDROID_VER="android16" ;;
+              "6.18") ANDROID_VER="android17" ;;
+              *)
+                  echo "[-] Error: Unsupported base version $BASE_VER. Cannot resolve a valid LTS branch."
+                  exit 1
+                  ;;
+          esac
+          LTS_KERNEL_BRANCH="${ANDROID_VER}-${BASE_VER}-lts"
+          echo "LTS_KERNEL_BRANCH=${LTS_KERNEL_BRANCH}" >> "$GITHUB_ENV"
+
           if [ -f "$DB_FILE" ]; then
               echo ">>> Querying $DB_FILE for branch match..."
-
-              # Extract the exact matching dictionary block for the kernel version
               JSON_RESULT=$(jq -r ".[\"$BASE_VER\"][] | select(.kernel == \"$TARGET\")" "$DB_FILE" 2>/dev/null || true)
 
               if [ -n "$JSON_RESULT" ]; then
                   A_VER=$(echo "$JSON_RESULT" | jq -r '.android_version')
                   K_DATE=$(echo "$JSON_RESULT" | jq -r '.date')
                   MANIFEST_BRANCH="common-${A_VER}-${BASE_VER}-${K_DATE}"
-
                   echo ">>> Precise match found in DB!"
               fi
           else
               echo "[-] Warning: Database file $DB_FILE not found in the repository."
           fi
 
-          # --- LTS FALLBACK & CRASH LOGIC ---
           if [ -z "$MANIFEST_BRANCH" ]; then
               echo "[-] Exact version not mapped. Bypassing database and defaulting to standard LTS branch..."
-
-              # Map standard GKI kernel bases to their logical LTS branches
-              case "$BASE_VER" in
-                  "5.10") ANDROID_VER="android12" ;;
-                  "5.15") ANDROID_VER="android13" ;;
-                  "6.1")  ANDROID_VER="android14" ;;
-                  "6.6")  ANDROID_VER="android15" ;;
-                  "6.12") ANDROID_VER="android16" ;;
-                  "6.18") ANDROID_VER="android17" ;;
-                  *)
-                      # Total nonsense kills the build
-                      echo "[-] Error: Unsupported base version $BASE_VER. Cannot resolve a valid LTS branch."
-                      exit 1
-                      ;;
-              esac
-
-              MANIFEST_BRANCH="common-${ANDROID_VER}-${BASE_VER}-lts"
+              MANIFEST_BRANCH="common-${LTS_KERNEL_BRANCH}"
           fi
 
           echo ">>> Target Branch successfully resolved: $MANIFEST_BRANCH"
-
-          # Export to environment for subsequent sync steps
-          echo "MANIFEST_BRANCH=${MANIFEST_BRANCH}" >> $GITHUB_ENV
-          echo "ROOT_MANAGER=${{ inputs.root_manager }}" >> $GITHUB_ENV
-          echo "MANIFEST_URL=https://android.googlesource.com/kernel/manifest" >> $GITHUB_ENV
+          echo "MANIFEST_BRANCH=${MANIFEST_BRANCH}" >> "$GITHUB_ENV"
+          echo "ROOT_MANAGER=${{ inputs.root_manager }}" >> "$GITHUB_ENV"
+          echo "MANIFEST_URL=https://android.googlesource.com/kernel/manifest" >> "$GITHUB_ENV"
 
       - name: Configure Build Channels
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true
         run: |
           echo "=== Configuring Build Channel: ${{ inputs.build_channel }} ==="
 
-          # 1. Define global upstream quirks based on the selected variant using local variables
           case "${{ inputs.root_manager }}" in
             "KernelSU-Next")
               U_REPO="KernelSU-Next/KernelSU-Next"
@@ -227,28 +232,26 @@ jobs:
               ;;
           esac
 
-          # Export global variables to the runner environment for subsequent steps
-          echo "UPSTREAM_REPO=$U_REPO" >> $GITHUB_ENV
-          echo "TARGET_BRANCH=$T_BRANCH" >> $GITHUB_ENV
-          echo "WORKFLOW_FILE=$W_FILE" >> $GITHUB_ENV
+          echo "UPSTREAM_REPO=$U_REPO" >> "$GITHUB_ENV"
+          echo "TARGET_BRANCH=$T_BRANCH" >> "$GITHUB_ENV"
+          echo "WORKFLOW_FILE=$W_FILE" >> "$GITHUB_ENV"
 
-          # 2. Route the variant to the appropriate build engine
           if [ "${{ inputs.build_channel }}" == "dynamic" ]; then
             echo ">>> Routing ${{ inputs.root_manager }} to Automated Dynamic Transplant..."
-            echo "USE_DYNAMIC_TRANSPLANT=true" >> $GITHUB_ENV
+            echo "USE_DYNAMIC_TRANSPLANT=true" >> "$GITHUB_ENV"
             if [ "${{ inputs.root_manager }}" == "SukiSU-Nova" ]; then
-              echo "KSU_VARIANT_REPO_URL=https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git" >> $GITHUB_ENV
+              echo "KSU_VARIANT_REPO_URL=https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git" >> "$GITHUB_ENV"
             else
-              echo "KSU_VARIANT_REPO_URL=https://github.com/$U_REPO.git" >> $GITHUB_ENV
+              echo "KSU_VARIANT_REPO_URL=https://github.com/$U_REPO.git" >> "$GITHUB_ENV"
             fi
-            echo "KSU_VARIANT_REF=$T_BRANCH" >> $GITHUB_ENV
-            echo "SUSFS_REPO_URL=https://gitlab.com/simonpunk/susfs4ksu.git" >> $GITHUB_ENV
+            echo "KSU_VARIANT_REF=$T_BRANCH" >> "$GITHUB_ENV"
+            echo "SUSFS_REPO_URL=https://gitlab.com/simonpunk/susfs4ksu.git" >> "$GITHUB_ENV"
           else
             echo ">>> Routing ${{ inputs.root_manager }} to Safe Fallback Fork (Stable branch)..."
-            echo "USE_DYNAMIC_TRANSPLANT=false" >> $GITHUB_ENV
-            echo "SUSFS_REPO_URL=https://gitlab.com/shoey63/susfs4ksu.git" >> $GITHUB_ENV
-            echo "KSU_VARIANT_REPO_URL=https://github.com/shoey63/${{ inputs.root_manager }}.git" >> $GITHUB_ENV
-            echo "KSU_VARIANT_REF=${{ inputs.build_channel }}" >> $GITHUB_ENV
+            echo "USE_DYNAMIC_TRANSPLANT=false" >> "$GITHUB_ENV"
+            echo "SUSFS_REPO_URL=https://gitlab.com/shoey63/susfs4ksu.git" >> "$GITHUB_ENV"
+            echo "KSU_VARIANT_REPO_URL=https://github.com/shoey63/${{ inputs.root_manager }}.git" >> "$GITHUB_ENV"
+            echo "KSU_VARIANT_REF=${{ inputs.build_channel }}" >> "$GITHUB_ENV"
           fi
         shell: bash
 
@@ -264,12 +267,16 @@ jobs:
           set -euo pipefail
           rm -rf kernel_workspace && mkdir -p kernel_workspace && cd kernel_workspace
           repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1
-          
+
+          # Redirect archived monthly android14-6.1-YYYY-MM refs to the active LTS branch
+          if [ "$BASE_VER" = "6.1" ]; then
+            find .repo/manifests -name '*.xml' -exec sed -i "s|android14-6\.1-[0-9]\{4\}-[0-9]\{2\}|${LTS_KERNEL_BRANCH}|g" {} +
+          fi
+
           MAX_RETRIES=3
           for i in $(seq 1 $MAX_RETRIES); do
             echo ">>> Running repo sync (Attempt $i of $MAX_RETRIES)..."
-            
-            if repo sync -c --no-tags --no-clone-bundle --current-branch -j$(nproc); then
+            if repo sync -c --no-tags --no-clone-bundle --current-branch --no-manifest-update -j$(nproc); then
               echo ">>> Repo sync successful!"
               break
             else
@@ -282,36 +289,113 @@ jobs:
             fi
           done
 
-          # Capture the PURE Google hash AND the official Unix timestamp (or apply user overrides)
           cd common
+
+          WANTED_SUB=$(echo "${{ inputs.target_version }}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | cut -d. -f3 || true)
+          CURRENT_SUB=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}' || true)
+          EXACT_GIT_SHA=$(echo "${{ inputs.custom_uname_r }}" | sed -nE 's/^.*-g([0-9a-fA-F]{7,40}).*$/\1/p')
+          echo ">>> Target SUBLEVEL: ${WANTED_SUB:-any}, Current SUBLEVEL: ${CURRENT_SUB:-unknown}, Target SHA: ${EXACT_GIT_SHA:-none}"
+
+          NEED_CHECKOUT=false
+          if [ -n "$WANTED_SUB" ] && [ "$CURRENT_SUB" != "$WANTED_SUB" ]; then
+            NEED_CHECKOUT=true
+          elif [ -n "$EXACT_GIT_SHA" ]; then
+            HEAD_SHA=$(git rev-parse HEAD)
+            if [[ "$HEAD_SHA" != "$EXACT_GIT_SHA"* ]]; then
+              NEED_CHECKOUT=true
+            fi
+          fi
+
+          if [ "$NEED_CHECKOUT" = "true" ]; then
+            REMOTE=$(git remote | head -n 1)
+            CHECKED_OUT=false
+
+            # Fast path 1: Shallow single-commit fetch (~3s instead of downloading full kernel history)
+            if [ -n "$EXACT_GIT_SHA" ]; then
+              echo ">>> Trying fast shallow fetch for commit ${EXACT_GIT_SHA}..."
+              if git fetch --depth=1 "$REMOTE" "$EXACT_GIT_SHA" 2>/dev/null; then
+                FETCHED_SUB=$(git show FETCH_HEAD:Makefile 2>/dev/null | grep -E '^SUBLEVEL =' | awk '{print $3}' || true)
+                if [ -z "$WANTED_SUB" ] || [ "$FETCHED_SUB" = "$WANTED_SUB" ]; then
+                  git checkout --detach FETCH_HEAD
+                  CHECKED_OUT=true
+                  echo ">>> Checked out exact commit ${EXACT_GIT_SHA} (SUBLEVEL=${FETCHED_SUB}) via fast shallow fetch."
+                else
+                  echo ">>> Note: Commit ${EXACT_GIT_SHA} has SUBLEVEL=${FETCHED_SUB} (wanted ${WANTED_SUB}); searching by SUBLEVEL instead."
+                fi
+              fi
+            fi
+
+            # Fast path 2: Shallow time-bounded fetch (since 2024-06-01) instead of full 20-year --unshallow
+            if [ "$CHECKED_OUT" != "true" ]; then
+              for SINCE_DATE in "2024-06-01" "2023-01-01"; do
+                echo ">>> Fetching bounded Git history from '$REMOTE' ($LTS_KERNEL_BRANCH, since ${SINCE_DATE})..."
+                git fetch --shallow-since="${SINCE_DATE}" "$REMOTE" "+refs/heads/${LTS_KERNEL_BRANCH}:refs/remotes/${REMOTE}/${LTS_KERNEL_BRANCH}" || continue
+
+                if [ -n "$EXACT_GIT_SHA" ] && git rev-parse --verify "${EXACT_GIT_SHA}^{commit}" >/dev/null 2>&1; then
+                  FETCHED_SUB=$(git show "${EXACT_GIT_SHA}:Makefile" 2>/dev/null | grep -E '^SUBLEVEL =' | awk '{print $3}' || true)
+                  if [ -z "$WANTED_SUB" ] || [ "$FETCHED_SUB" = "$WANTED_SUB" ]; then
+                    echo ">>> Exact Google commit ${EXACT_GIT_SHA} found — checking out directly..."
+                    git checkout --detach "$EXACT_GIT_SHA"
+                    CHECKED_OUT=true
+                    break
+                  fi
+                fi
+
+                if [ -n "$WANTED_SUB" ]; then
+                  echo ">>> Searching latest commit with SUBLEVEL = ${WANTED_SUB} in Makefile..."
+                  for c in $(git log --format="%H" "${REMOTE}/${LTS_KERNEL_BRANCH}" -- Makefile); do
+                    if git show "$c:Makefile" 2>/dev/null | grep -qx "SUBLEVEL = ${WANTED_SUB}"; then
+                      echo ">>> Found commit for SUBLEVEL = ${WANTED_SUB}: $c — checking out..."
+                      git checkout --detach "$c"
+                      CHECKED_OUT=true
+                      break
+                    fi
+                  done
+                  if [ "$CHECKED_OUT" = "true" ]; then
+                    break
+                  fi
+                fi
+              done
+            fi
+
+            if [ "$CHECKED_OUT" != "true" ]; then
+              echo "[-] FATAL: Could not locate matching commit for target ${WANTED_SUB:-$EXACT_GIT_SHA}!"
+              exit 1
+            fi
+          fi
+
+          FINAL_SUB=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}' || true)
+          echo ">>> Verified Makefile SUBLEVEL before build: $FINAL_SUB"
+          if [ -n "$WANTED_SUB" ] && [ "$FINAL_SUB" != "$WANTED_SUB" ]; then
+            echo "[-] FATAL: SUBLEVEL is $FINAL_SUB instead of $WANTED_SUB. Aborting!"
+            exit 1
+          fi
 
           INPUT_R="${{ inputs.custom_uname_r }}"
           INPUT_V="${{ inputs.custom_uname_v }}"
 
           if [ -n "$INPUT_R" ]; then
-            # Strip any leading/trailing whitespace and extract everything after '-g' (preserving -abXXXX)
             CLEAN_HASH=$(echo "$INPUT_R" | xargs | sed -E 's/^.*-g([0-9a-fA-F]+.*)$/\1/; s/^g([0-9a-fA-F]+)/\1/')
-            echo "OFFICIAL_HASH=$CLEAN_HASH" >> $GITHUB_ENV
+            echo "OFFICIAL_HASH=$CLEAN_HASH" >> "$GITHUB_ENV"
             echo ">>> [OVERRIDE] Using Custom Release Suffix: -g$CLEAN_HASH"
           else
             DEFAULT_HASH=$(git rev-parse --short=12 HEAD)
-            echo "OFFICIAL_HASH=$DEFAULT_HASH" >> $GITHUB_ENV
+            echo "OFFICIAL_HASH=$DEFAULT_HASH" >> "$GITHUB_ENV"
             echo ">>> Captured Default Hash: $DEFAULT_HASH"
           fi
 
           if [ -n "$INPUT_V" ]; then
-            # Strip '#1 SMP PREEMPT ' prefix if full uname -v was pasted
             CLEAN_DATE_STR=$(echo "$INPUT_V" | sed -E 's/^#[0-9]+[[:space:]]+(SMP[[:space:]]+)?(PREEMPT(_DYNAMIC|_RT)?[[:space:]]+)?//')
             if [[ "$CLEAN_DATE_STR" =~ ^[0-9]+$ ]]; then
               CUSTOM_EPOCH="$CLEAN_DATE_STR"
             else
               CUSTOM_EPOCH=$(date -u -d "$CLEAN_DATE_STR" +%s)
             fi
-            echo "OFFICIAL_DATE=$CUSTOM_EPOCH" >> $GITHUB_ENV
+            echo "OFFICIAL_DATE=$CUSTOM_EPOCH" >> "$GITHUB_ENV"
             echo ">>> [OVERRIDE] Using Custom Date: $CLEAN_DATE_STR (Epoch: $CUSTOM_EPOCH)"
           else
             DEFAULT_DATE=$(git log -1 --format=%ct)
-            echo "OFFICIAL_DATE=$DEFAULT_DATE" >> $GITHUB_ENV
+            echo "OFFICIAL_DATE=$DEFAULT_DATE" >> "$GITHUB_ENV"
             echo ">>> Captured Default Date: $DEFAULT_DATE"
           fi
 
@@ -323,23 +407,20 @@ jobs:
           if [[ -n "$MANIFEST" ]]; then
               echo ">>> Calculating SuSFS branch from manifest branch: $MANIFEST..."
               SUSFS_BRANCH=$(echo "$MANIFEST" | sed -E 's/common-(android[0-9]+-[0-9]+\.[0-9]+).*/gki-\1-dev/')
-              echo ">>> Target SuSFS Branch mapped to: $SUSFS_BRANCH"
-              echo "SUSFS_NEXT_REF=${SUSFS_BRANCH}" >> $GITHUB_ENV
-
-              # Export to GITHUB_ENV
-              echo "SUSFS_BRANCH=${SUSFS_BRANCH}" >> $GITHUB_ENV
+              echo "SUSFS_NEXT_REF=${SUSFS_BRANCH}" >> "$GITHUB_ENV"
+              echo "SUSFS_BRANCH=${SUSFS_BRANCH}" >> "$GITHUB_ENV"
               echo ">>> Target SuSFS Branch set to: ${SUSFS_BRANCH}"
           else
               echo "[-] Warning: MANIFEST_BRANCH not found. Falling back to default."
-              echo "SUSFS_BRANCH=gki-android14-6.1-dev" >> $GITHUB_ENV
+              echo "SUSFS_NEXT_REF=gki-android14-6.1-dev" >> "$GITHUB_ENV"
+              echo "SUSFS_BRANCH=gki-android14-6.1-dev" >> "$GITHUB_ENV"
           fi
-          
+
       - name: Resolve Upstream Hash and Artifacts
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true && (inputs.build_channel == 'dynamic' || inputs.build_channel == 'main')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Resolving upstream hash for ${{ inputs.root_manager }}
           if [ "${ROOT_MANAGER}" = "SukiSU-Nova" ]; then
               echo ">>> SukiSU-Nova: Resolving bleeding-edge main commit from Forgejo (fork fallback if fails)..."
               SHA=$(curl -4 --http1.1 -sL --connect-timeout 10 --max-time 20 \
@@ -375,30 +456,29 @@ jobs:
               RUNS_JSON=$(curl -s -H "Authorization: token $GH_TOKEN" \
                 "https://api.github.com/repos/$UPSTREAM_REPO/actions/workflows/$WORKFLOW_FILE/runs?branch=$TARGET_BRANCH&status=success&per_page=15")
               RUN_DATA=$(echo "$RUNS_JSON" | jq -r '.workflow_runs[]? | "\(.id)|\(.head_sha)"')
-              
+
               for ENTRY in $RUN_DATA; do
                   RUN_ID=$(echo "$ENTRY" | cut -d'|' -f1)
                   SHA=$(echo "$ENTRY" | cut -d'|' -f2)
-                  
+
                   ARTIFACTS_JSON=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$UPSTREAM_REPO/actions/runs/$RUN_ID/artifacts")
                   VALID_ARTIFACTS=$(echo "$ARTIFACTS_JSON" | jq -r '[.artifacts[]? | select(.name | test("(?i)(manager|kernelsu[_-]v|bakasu|sukisu)")) | select(.name | test("(?i)(debug|mappings|gradle|armeabi-v7a|universal|x86_64|riscv64)") | not) | select(.expired == false)] | length')
-                  
+
                   if [ "$VALID_ARTIFACTS" -gt 0 ]; then
                       echo ">>> SUCCESS! Found valid artifacts on Run ID: $RUN_ID (SHA: ${SHA:0:7})"
                       UPSTREAM_HASH="$SHA"
-                      
-                      echo "UPSTREAM_HASH=$SHA" >> $GITHUB_ENV
-                      echo "UPSTREAM_RUN_ID=$RUN_ID" >> $GITHUB_ENV
+                      echo "UPSTREAM_HASH=$SHA" >> "$GITHUB_ENV"
+                      echo "UPSTREAM_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
                       break
                   fi
               done
-              
+
               if [ -z "${UPSTREAM_HASH:-}" ]; then
                  echo "[-] FATAL: Could not resolve a valid Upstream Hash."
                  exit 1
               fi
           fi
-          
+
       - name: Restore SukiSU-Nova APK Cache
         if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true
         id: sukisu_apk_cache
@@ -428,7 +508,7 @@ jobs:
         with:
           path: manager_apk
           key: sukisu-nova-apk-${{ env.UPSTREAM_HASH || format('v{0}', env.SUKISU_APK_VER) }}
-          
+
       - name: Integrate Root Manager (${{ inputs.root_manager }})
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true
         env:
@@ -452,6 +532,60 @@ jobs:
       - name: Fix SUSFS Patch Rejections
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true && inputs.build_channel != 'main'
         run: |
+          python3 - << 'PYEOF'
+          import os
+
+          ns_c = "kernel_workspace/common/fs/namespace.c"
+          ns_rej = ns_c + ".rej"
+          if os.path.exists(ns_c):
+              with open(ns_c, "r") as f:
+                  content = f.read()
+              anchor = '#include "internal.h"\n'
+              if anchor in content:
+                  inject = ""
+                  if "#include <linux/susfs_def.h>" not in content:
+                      inject += (
+                          "#ifdef CONFIG_KSU_SUSFS\n"
+                          "#include <linux/susfs_def.h>\n"
+                          "#endif // #ifdef CONFIG_KSU_SUSFS\n\n"
+                      )
+                  if "#define CL_COPY_MNT_NS" not in content:
+                      inject += (
+                          "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                          "extern bool susfs_is_current_ksu_domain(void);\n"
+                          "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n"
+                          "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+                          "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\n"
+                      )
+                  if inject:
+                      content = content.replace(anchor, anchor + inject, 1)
+                      with open(ns_c, "w") as f:
+                          f.write(content)
+                      print(">>> Injected missing SuSFS declarations into fs/namespace.c")
+                  if os.path.exists(ns_rej) and "#include <linux/susfs_def.h>" in content and "#define CL_COPY_MNT_NS" in content:
+                      os.remove(ns_rej)
+                      print(">>> Removed resolved common/fs/namespace.c.rej")
+
+          base_c = "kernel_workspace/common/fs/proc/base.c"
+          base_rej = base_c + ".rej"
+          if os.path.exists(base_c):
+              with open(base_c, "r") as f:
+                  content = f.read()
+              anchor = '#include "internal.h"\n'
+              if anchor in content and "#include <linux/susfs_def.h>" not in content:
+                  inc_block = (
+                      "#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+                      "#include <linux/susfs_def.h>\n"
+                      "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n\n"
+                  )
+                  content = content.replace(anchor, inc_block + anchor, 1)
+                  with open(base_c, "w") as f:
+                      f.write(content)
+                  print(">>> Injected missing susfs_def.h into fs/proc/base.c")
+              if os.path.exists(base_rej) and "#include <linux/susfs_def.h>" in content:
+                  os.remove(base_rej)
+                  print(">>> Removed resolved common/fs/proc/base.c.rej")
+          PYEOF
           bash ./scripts/fix_susfs_rejections.sh
 
       - name: Configure Kconfigs
@@ -521,6 +655,12 @@ jobs:
           SRC_FILES=($(pwd)/tools/user_source/*)
           if [ ${#SRC_FILES[@]} -gt 0 ]; then
             cp -r "$(pwd)/tools/user_source/"* kernel_workspace/common/
+            if [ "$NOMOUNT_MODE" = "No" ]; then
+              echo ">>> enable_nomount is No — excluding bundled fs/nomount from kernel tree..."
+              rm -rf kernel_workspace/common/fs/nomount
+              sed -i '/nomount\//d' kernel_workspace/common/fs/Makefile 2>/dev/null || true
+              sed -i '/fs\/nomount\/Kconfig/d' kernel_workspace/common/fs/Kconfig 2>/dev/null || true
+            fi
             echo "  -> Files injected successfully."
           else
             echo "  -> No files found in tools/user_source/ to inject."
@@ -533,7 +673,6 @@ jobs:
         if: inputs.enable_net_opts == true
         run: |
           PATCH_DIR="$(pwd)/tools/user_patches"
-          
           echo ">>> Target Base Version for patches: $BASE_VER"
 
           if [ -d "$PATCH_DIR" ]; then
@@ -546,17 +685,11 @@ jobs:
 
               for patch_file in "${patches[@]}"; do
                 filename=$(basename "$patch_file")
-                
-                # Condition 1: Exact BASE_VER match (e.g., 6.1-0001-fix.patch)
                 if [[ "$filename" == "${BASE_VER}-"* ]]; then
                   echo "  -> [MATCH] Applying version-specific patch: $filename..."
                   patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
-                  
-                # Condition 2: Matches any other kernel version prefix (e.g., 6.6-0005.patch)
                 elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
-                  continue # Silently skip non-matching versions
-                  
-                # Condition 3: Universal patch (e.g., 0007-security-fix.patch)
+                  continue
                 else
                   echo "  -> [GENERIC] Applying generic patch: $filename..."
                   patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
@@ -576,13 +709,12 @@ jobs:
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
           ROOT_MANAGER: ${{ inputs.root_manager }}
         run: |
-          # Injecting the REAL Google identity into the script session
           OFFICIAL_HASH=${{ env.OFFICIAL_HASH }} \
           OFFICIAL_DATE=${{ env.OFFICIAL_DATE }} \
           bash ./scripts/build_kernel.sh
-  
+
       - name: Inject KernelPatch (KPM) Engine
-        if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true
+        if: inputs.root_manager == 'SukiSU-Nova' && inputs.enable_ksu_susfs == true && inputs.enable_kpm == true
         run: |
           STAGED_APK=$(find manager_apk -maxdepth 1 -type f -name '*.apk' | head -n 1 || true)
           if [ -z "$STAGED_APK" ] || [ ! -s "$STAGED_APK" ]; then
@@ -650,7 +782,6 @@ jobs:
           mkdir -p out/final
           echo -e "MANIFEST_URL=${MANIFEST_URL}\nMANIFEST_BRANCH=${MANIFEST_BRANCH}\nOTA_URL=${OTA_URL}\nTIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" > out/final/repack_metadata.txt
 
-          # Sanitize inputs.build_name: replace spaces and slashes with underscores
           SAFE_BUILD_NAME=$(echo "${{ inputs.build_name }}" | tr ' /' '__')
 
           AK3_REPO="https://github.com/shoey63/AnyKernel3.git"
@@ -658,26 +789,20 @@ jobs:
 
           if [ "$REPACK_ENABLED" != "true" ]; then
             echo ">>> No OTA provided. Falling back to AnyKernel3 Zip generation..."
-
-            # Prepend root manager to the standalone AK3 artifact name
-            echo "ARTIFACT_NAME=${{ inputs.root_manager }}-${{ inputs.target_version }}-AK3" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=${{ inputs.root_manager }}-${{ inputs.target_version }}-AK3" >> "$GITHUB_ENV"
 
             git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
             cp -r AnyKernel3-Builder/* out/final/
-
           else
             echo ">>> OTA Repack detected. Outputting standard boot image and AK3 zip."
-            # Use the sanitized name for the parent artifact zip
-            echo "ARTIFACT_NAME=${SAFE_BUILD_NAME}" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=${SAFE_BUILD_NAME}" >> "$GITHUB_ENV"
 
-            # Generate the specific AK3 zip for inclusion in the artifact
             git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
 
-            # Zip the AK3 payload explicitly into out/final/ with root manager prepended
             cd AnyKernel3-Builder
             zip -r9 "../out/final/${{ inputs.root_manager }}-${{ inputs.target_version }}-AK3.zip" *
             cd ..
@@ -685,7 +810,7 @@ jobs:
 
           echo ">>> Final Artifact Directory:"
           ls -lah out/final/
-          
+
       - name: Fetch Matching Manager APK
         if: inputs.root_manager != 'Stock' && inputs.enable_ksu_susfs == true
         id: fetch_manager
@@ -703,7 +828,7 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: out/final/
           if-no-files-found: error
-          
+
       - name: Fetch NoMount KernelSU Module
         if: inputs.enable_nomount != 'No'
         env:
@@ -730,7 +855,6 @@ jobs:
             unzip -q temp_artifact.zip -d nomount_stage/
             rm temp_artifact.zip
 
-            # GitHub Actions wraps zip files in an outer archive; unwrap if nested
             INNER_ZIP=$(find nomount_stage -maxdepth 2 -name "*.zip" | head -n 1)
             if [ -n "$INNER_ZIP" ]; then
               echo "  -> Unpacking nested module archive: $(basename "$INNER_ZIP")"
@@ -760,7 +884,7 @@ jobs:
           echo "  -> Success! Extracted contents:"
           ls -la nomount_extracted/
         shell: bash
-        
+
       - name: Upload NoMount Module
         if: inputs.enable_nomount != 'No'
         uses: actions/upload-artifact@v7
