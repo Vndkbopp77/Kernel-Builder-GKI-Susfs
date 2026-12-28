@@ -139,7 +139,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo swapoff -a || true
-          rm -f /swapfile
+          sudo rm -f /swapfile
           sudo fallocate -l 16G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
@@ -160,7 +160,7 @@ jobs:
           echo "BASE_VER=$BASE_VER" >> "$GITHUB_ENV"
 
           if [ -f "$DB_FILE" ]; then
-            JSON_RESULT=$(jq -r ".[\"$BASE_VER\"][]? | select(.kernel == \"$TARGET\")" "$DB_FILE" 2>/dev/null || true)
+            JSON_RESULT=$(jq -r ".["$BASE_VER"][]? | select(.kernel == "$TARGET")" "$DB_FILE" 2>/dev/null || true)
             if [ -n "$JSON_RESULT" ]; then
               A_VER=$(echo "$JSON_RESULT" | jq -r '.android_version')
               K_DATE=$(echo "$JSON_RESULT" | jq -r '.date')
